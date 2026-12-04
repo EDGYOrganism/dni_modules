@@ -1,6 +1,7 @@
 from itertools import product
 
 import pytest
+import snntorch
 import torch
 from torch import nn
 
@@ -17,7 +18,7 @@ LINEAR_DECOUPLED_NET_TEST_CASES = list(
         [10, 100],  # in_features,
         [10, 30],  # hidden_dni_features,
         [5, 10],  # out_features
-        [0, 2],  # num_hidden_dni
+        [0, 4],  # num_hidden_dni
         [False, True],  # target_injection
     )
 )
@@ -239,7 +240,9 @@ def test_linear_decoupled_net_forward(
             if isinstance(module, nn.Linear):
                 linear_clones[f"{name}.weight"] = module.weight.detach().clone()
 
-        out = net(x, targets, lr, loss_fn, local_update)
+        layer_out, layer_mem, layer_elig_eps, synth_grad_out = net(
+            x, targets, lr, loss_fn, local_update
+        )
 
         if local_update and not eval:
             for name, module in net.arch.named_modules():
@@ -253,7 +256,47 @@ def test_linear_decoupled_net_forward(
                             if torch.count_nonzero(param_tensor.grad).item() > 0:
                                 assert not torch.allclose(param_tensor, old_tensor)
 
-        assert out.shape == (T, B, out_features)
+        assert len(layer_out) == len(net.arch)
+        for layer_index, layer in enumerate(net.arch):
+            expected_num_features = (
+                hidden_dni_features if layer_index < len(net.arch) - 1 else out_features
+            )
+            assert layer_out[f"layer_{layer_index}"].shape == (
+                T,
+                B,
+                expected_num_features,
+            )
+
+            if eval:
+                # Check that synth_grad_out and layer_elig_eps are empty dictionaries
+                assert not synth_grad_out
+                assert not layer_elig_eps
+            else:
+                assert synth_grad_out[f"layer_{layer_index}"].shape == (
+                    T,
+                    B,
+                    expected_num_features,
+                )
+
+                if type(layer["dni"].activation) is snntorch.Leaky:
+                    assert layer_elig_eps[f"layer_{layer_index}"].shape == (
+                        T,
+                        B,
+                        net.arch[layer_index]["dni"].layer.in_features,
+                    )
+                else:
+                    # Check that layer_elig_eps is an empty dictionary
+                    assert not layer_elig_eps
+
+            if type(layer["dni"].activation) is snntorch.Leaky:
+                assert layer_mem[f"layer_{layer_index}"].shape == (
+                    T,
+                    B,
+                    expected_num_features,
+                )
+            else:
+                # Check that layer_mem is an empty dictionary
+                assert not layer_mem
 
         # Check that elig_eps for every DNI contains only zeros
         for layer_index in range(len(net.arch)):

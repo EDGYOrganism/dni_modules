@@ -137,7 +137,9 @@ class LinearDecoupledNet(DecoupledNet):
         lr: float,
         loss_fn,
         local_update: bool = False,
-    ):
+    ) -> tuple[
+        dict[torch.Tensor], dict[torch.Tensor], dict[torch.Tensor], dict[torch.Tensor]
+    ]:
         """Propagates input through all the DNI layers of the LinearDecoupledNet. If LinearDecoupledNet is in training mode, DNI and SynthGrad parameters are updated.
 
         Parameters
@@ -156,8 +158,11 @@ class LinearDecoupledNet(DecoupledNet):
 
         Returns
         -------
-        torch.Tensor
-            Output tensor with shape :math:`(T, B, H_{out})`, where :math:`T` is the number of time steps, :math:`B` is the batch size, :math:`H_{out}` is the number of output features.
+        Tuple consisting of four dict[torch.Tensor] dictionaries.
+        The 1st dictionary (layer_out) consists of tensors with the outputs from hidden layer and final DNI layer. Their shape is :math:`(T, B, H)`, where :math:`T` is the number of time steps, :math:`B` is the batch size and :math:`H` is the number of the layer's neurons.
+        The 2nd dictionary (layer_mem) consists of tensors with the membrane potential of a DNI layer's neurons. Their shape is the same as in the previous dictionary. The layer_mem dictionary is empty if non-spiking activations are used.
+        The 3rd dictionary (layer_elig_eps) contains elig_eps tensors from DNI layers. If a Leaky activation is used, their shape is :math:`(T, B, H_{in})`, where :math:`H_{in}` is the number of the layer's input features. Otherwise, the layer_elig_eps dictionary is empty since no eligibility traces are used with non-spiking activations. An empty dictionary is also returned when the network is in evaluation mode.
+        The 4th dictionary (synth_grad_out) contains the output tensors from synthetic gradient modules.  Their shape is the same as in the first dictionary. The synth_grad_out dictionary is empty if the network is in evaluation module.
         """
 
         T = x.shape[0]
@@ -169,15 +174,32 @@ class LinearDecoupledNet(DecoupledNet):
         y = nn.functional.one_hot(targets, num_classes=self.out_features).to(
             torch.float
         )
-        out = []
 
-        # Reset membrane potentials for Leaky activations and initialize DNI elig_eps
-        for layer in self.arch:
+        # Create empty dictionaries for storing layer output, membrane potential,
+        # elig_eps and synthetic gradient module output generated from each DNI and
+        # corresponding synthetic gradient module at every timestep
+        layer_out = {}
+        layer_mem = {}
+        layer_elig_eps = {}
+        synth_grad_out = {}
+
+        # Add an empty list to layer_out, layer_mem, layer_elig_eps and synth_grad_out dictionaries
+        # for each DNI and synthetic gradient module.
+        # Reset membrane potentials and initialize DNI elig_eps for Leaky activations.
+        for layer_index, layer in enumerate(self.arch):
+            layer_out[f"layer_{layer_index}"] = []
+
             if type(layer["dni"].activation) is snntorch.Leaky:
                 layer["dni"].activation.reset_mem()
                 assert torch.count_nonzero(layer["dni"].activation.mem) == 0
 
                 layer["dni"].init_elig_eps(B)
+                layer_mem[f"layer_{layer_index}"] = []
+
+            if self.training:
+                if type(layer["dni"].activation) is snntorch.Leaky:
+                    layer_elig_eps[f"layer_{layer_index}"] = []
+                synth_grad_out[f"layer_{layer_index}"] = []
 
         for t in range(T):
             z_l = self.arch[0]["dni"](x[t])
@@ -195,6 +217,13 @@ class LinearDecoupledNet(DecoupledNet):
                 # Update DNI parameter gradients
                 self.arch[0]["dni"].update_dni_param_grad(x[t], z_l, synth_delta_l)
 
+                # Record synthetic gradient and elig_eps
+                synth_grad_out["layer_0"].append(synth_delta_l.detach())
+                if type(self.arch[0]["dni"].activation) is snntorch.Leaky:
+                    layer_elig_eps["layer_0"].append(
+                        self.arch[0]["dni"].elig_eps.detach()
+                    )
+
                 # Apply local parameter updates
                 if local_update:
                     with torch.no_grad():
@@ -205,9 +234,21 @@ class LinearDecoupledNet(DecoupledNet):
 
             z_l = z_l.detach().requires_grad_(True)
 
+            # Record layer output and membrane potential
+            layer_out["layer_0"].append(z_l)
+            if type(self.arch[0]["dni"].activation) is snntorch.Leaky:
+                layer_mem["layer_0"].append(self.arch[0]["dni"].activation.mem)
+
             for layer_index in range(len(self.arch) - 1):
                 # Compute z_{l+1}
                 z_l_plus_1 = self.arch[layer_index + 1]["dni"](z_l)
+
+                # Record layer output and membrane potential
+                layer_out[f"layer_{layer_index + 1}"].append(z_l_plus_1.detach())
+                if type(self.arch[layer_index + 1]["dni"].activation) is snntorch.Leaky:
+                    layer_mem[f"layer_{layer_index + 1}"].append(
+                        self.arch[layer_index + 1]["dni"].activation.mem
+                    )
 
                 if self.training:
                     if layer_index < len(self.arch) - 2:
@@ -231,6 +272,18 @@ class LinearDecoupledNet(DecoupledNet):
                         z_l_plus_1,
                         synth_delta_l_plus_1,
                     )
+
+                    # Record synthetic gradient and elig_eps
+                    synth_grad_out[f"layer_{layer_index + 1}"].append(
+                        synth_delta_l_plus_1.detach()
+                    )
+                    if (
+                        type(self.arch[layer_index + 1]["dni"].activation)
+                        is snntorch.Leaky
+                    ):
+                        layer_elig_eps[f"layer_{layer_index + 1}"].append(
+                            self.arch[layer_index + 1]["dni"].elig_eps.detach()
+                        )
 
                     # Apply local parameter updates
                     if local_update:
@@ -261,14 +314,31 @@ class LinearDecoupledNet(DecoupledNet):
                 if self.training:
                     synth_delta_l = synth_delta_l_plus_1
 
-            out.append(z_l)
+        # Apply torch.stack() to recorded DNI layer output and membrane potential.
+        # If in training mode clear eligibility traces and apply torch.stack() to recorded elig_eps and synth gradient module outputs.
+        for layer_index, layer in enumerate(self.arch):
+            layer_out[f"layer_{layer_index}"] = torch.stack(
+                layer_out[f"layer_{layer_index}"], dim=0
+            )
 
-        # Clear eligibility traces if in training mode
-        if self.training:
-            for layer in self.arch:
+            if type(layer["dni"].activation) is snntorch.Leaky:
+                layer_mem[f"layer_{layer_index}"] = torch.stack(
+                    layer_mem[f"layer_{layer_index}"], dim=0
+                )
+
+            if self.training:
                 layer["dni"].clear_elig_eps()
 
-        return torch.stack(out, dim=0)
+                if type(layer["dni"].activation) is snntorch.Leaky:
+                    layer_elig_eps[f"layer_{layer_index}"] = torch.stack(
+                        layer_elig_eps[f"layer_{layer_index}"], dim=0
+                    )
+
+                synth_grad_out[f"layer_{layer_index}"] = torch.stack(
+                    synth_grad_out[f"layer_{layer_index}"], dim=0
+                )
+
+        return layer_out, layer_mem, layer_elig_eps, synth_grad_out
 
 
 class Conv2dDecoupledNet(DecoupledNet):
